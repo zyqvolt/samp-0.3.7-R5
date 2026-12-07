@@ -1,0 +1,104 @@
+name: Progress
+
+# Builds samp.dll with the original toolchain (VC++ .NET 2003 under Wine), compares it byte by byte
+# with the original SA-MP 0.3.7-R5 samp.dll and reports to https://decompilati.onl/projects/samp-r5-bytematching
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: progress-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  progress:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Wine and unpackers
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends wine32 wine aria2 p7zip-full cabextract msitools >/dev/null
+          wine --version
+          python3 -m pip install --quiet capstone pefile
+
+      - name: Toolchain cache
+        id: toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/r5-tools
+          key: r5-toolchain-${{ hashFiles('tools/progress/setup-toolchain.sh') }}
+
+      - name: Fetch toolchain (VC++ 7.1, Platform SDK Feb 2003, DirectX SDK Apr 2005)
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: bash tools/progress/setup-toolchain.sh ~/r5-tools
+
+      - name: Original samp.dll cache
+        uses: actions/cache@v4
+        with:
+          path: ~/r5-original
+          key: r5-original-b72b5dbe
+
+      - name: Fetch original samp.dll
+        run: bash tools/progress/get-original.sh ~/r5-original
+
+      - name: Build samp.dll
+        env:
+          R5_WINEPREFIX: ${{ runner.temp }}/wine
+        run: python3 tools/progress/build.py . ~/r5-tools
+
+      - name: Compare with the original
+        run: |
+          python3 tools/progress/compare.py ~/r5-original/samp.dll build/binaries/Release/samp.dll \
+            build/binaries/Release/samp.map --json report.json --list functions.tsv | tee compare.txt
+          python3 tools/progress/layout.py ~/r5-original/samp.dll build/binaries/Release/samp.dll functions.tsv --report report.json | tee layout.txt || echo "layout score skipped"
+          {
+            echo '### Byte-matching progress'
+            echo '```'
+            cat compare.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Package samp.dll
+        run: |
+          mkdir -p out && cp build/binaries/Release/samp.dll out/
+          (cd out && sha256sum samp.dll > SHA256SUMS.txt)
+          if cmp -s ~/r5-original/samp.dll out/samp.dll; then echo "samp.dll: IDENTICAL to the official 0.3.7-R5" | tee -a "$GITHUB_STEP_SUMMARY"; else echo "samp.dll: differs from the official 0.3.7-R5 (expected on modified branches)" | tee -a "$GITHUB_STEP_SUMMARY"; fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: samp-dll-${{ github.ref_name }}
+          path: out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: progress
+          path: |
+            report.json
+            functions.tsv
+            build/binaries/Release/samp.dll
+            build/binaries/Release/samp.map
+
+      - name: Report to decompilati.onl
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/0.3.7-R5'
+        env:
+          DECOMP_API_KEY: ${{ secrets.DECOMP_API_KEY }}
+        run: |
+          if [ -z "$DECOMP_API_KEY" ]; then echo "No DECOMP_API_KEY secret: skipping the decompilati.onl report"; exit 0; fi
+          python3 - <<'PY'
+          import json, os, subprocess
+          r = json.load(open("report.json"))
+          r["commit"] = os.environ["GITHUB_SHA"]
+          r["message"] = subprocess.run(["git", "log", "-1", "--format=%s"], capture_output=True, text=True).stdout.strip()
+          json.dump(r, open("report-post.json", "w"))
+          PY
+          curl --fail-with-body -sS -X POST "https://decompilati.onl/api/v1/progress" \
+            -H "Authorization: Bearer $DECOMP_API_KEY" -H "Content-Type: application/json" \
+            --data @report-post.json

@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+/third-party/bass/** -text
+/third-party/detours/** -text
+/third-party/dxut/** -text
+
+*.dfm -text
+
+# github
+third-party/** linguist-vendored
